@@ -1,27 +1,8 @@
-"""Register and run named health checks for LLM agent components.
+"""
+agent_health_check — register and run named health checks for agent loops.
 
-Checks are plain callables that return a :class:`HealthResult` or raise an
-exception (which is caught and turned into a failing result).
-
-Example::
-
-    from agent_health_check import AgentHealthCheck
-
-    checks = AgentHealthCheck()
-
-    @checks.register("api_key")
-    def check_api_key() -> HealthResult:
-        import os
-        key = os.getenv("OPENAI_API_KEY", "")
-        if not key:
-            return HealthResult.fail("OPENAI_API_KEY is not set")
-        return HealthResult.ok("key present")
-
-    checks.register("always_ok", lambda: HealthResult.ok())
-
-    results = checks.run_all()
-    for name, result in results.items():
-        print(f"{name}: {result.status.value} — {result.message}")
+Define checks (API reachable? Tool callable? Budget remaining?),
+run them all at once, and get a structured report. Zero dependencies.
 """
 
 from __future__ import annotations
@@ -32,81 +13,172 @@ from enum import Enum
 from typing import Any, Callable
 
 
-class HealthStatus(Enum):
-    """Outcome of a single health check."""
+# ---------------------------------------------------------------------------
+# Status types
+# ---------------------------------------------------------------------------
 
+class Status(str, Enum):
     OK = "ok"
     WARN = "warn"
     FAIL = "fail"
+    SKIP = "skip"
 
 
-@dataclass(frozen=True)
-class HealthResult:
-    """Result of running one health check.
+@dataclass
+class CheckResult:
+    """Result of a single health check."""
 
-    Attributes:
-        status:      :class:`HealthStatus` value.
-        message:     Human-readable explanation.
-        data:        Optional extra context.
-        latency_ms:  How long the check took in milliseconds.
-    """
-
-    status: HealthStatus
+    name: str
+    status: Status
     message: str = ""
-    data: dict[str, Any] = field(default_factory=dict)
-    latency_ms: float = 0.0
-
-    @classmethod
-    def ok(cls, message: str = "OK", **data: Any) -> HealthResult:
-        """Convenience constructor for a passing result."""
-        return cls(status=HealthStatus.OK, message=message, data=dict(data))
-
-    @classmethod
-    def warn(cls, message: str = "Warning", **data: Any) -> HealthResult:
-        """Convenience constructor for a warning result."""
-        return cls(status=HealthStatus.WARN, message=message, data=dict(data))
-
-    @classmethod
-    def fail(cls, message: str = "Failed", **data: Any) -> HealthResult:
-        """Convenience constructor for a failing result."""
-        return cls(status=HealthStatus.FAIL, message=message, data=dict(data))
+    duration_ms: float = 0.0
+    details: dict[str, Any] = field(default_factory=dict)
 
     @property
-    def is_ok(self) -> bool:
-        """``True`` when status is :attr:`HealthStatus.OK`."""
-        return self.status is HealthStatus.OK
+    def ok(self) -> bool:
+        return self.status == Status.OK
 
     @property
-    def is_warn(self) -> bool:
-        """``True`` when status is :attr:`HealthStatus.WARN`."""
-        return self.status is HealthStatus.WARN
+    def failed(self) -> bool:
+        return self.status == Status.FAIL
 
     @property
-    def is_fail(self) -> bool:
-        """``True`` when status is :attr:`HealthStatus.FAIL`."""
-        return self.status is HealthStatus.FAIL
+    def warned(self) -> bool:
+        return self.status == Status.WARN
 
-    def __str__(self) -> str:
-        return f"[{self.status.value.upper()}] {self.message}"
-
-
-class CheckNotFoundError(KeyError):
-    """Raised when a check name is not registered."""
+    def __repr__(self) -> str:
+        return f"CheckResult({self.name!r}, status={self.status.value!r}, msg={self.message!r})"
 
 
-class AgentHealthCheck:
-    """Registry for named health checks.
+@dataclass
+class HealthReport:
+    """Aggregated results from running all health checks."""
 
-    Args:
-        catch_exceptions: When ``True`` (default), exceptions raised by a
-                          check function are caught and turned into a
-                          ``FAIL`` result.  When ``False``, exceptions
-                          propagate to the caller.
+    results: list[CheckResult]
+    ran_at: float = field(default_factory=time.time)
+
+    @property
+    def ok(self) -> bool:
+        """True if all checks passed (no FAIL)."""
+        return all(r.status != Status.FAIL for r in self.results)
+
+    @property
+    def all_ok(self) -> bool:
+        """True if every check is Status.OK (no WARN, FAIL, SKIP)."""
+        return all(r.status == Status.OK for r in self.results)
+
+    @property
+    def failed(self) -> list[CheckResult]:
+        return [r for r in self.results if r.failed]
+
+    @property
+    def warned(self) -> list[CheckResult]:
+        return [r for r in self.results if r.warned]
+
+    @property
+    def passed(self) -> list[CheckResult]:
+        return [r for r in self.results if r.ok]
+
+    @property
+    def skipped(self) -> list[CheckResult]:
+        return [r for r in self.results if r.status == Status.SKIP]
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "total": len(self.results),
+            "passed": len(self.passed),
+            "warned": len(self.warned),
+            "failed": len(self.failed),
+            "skipped": len(self.skipped),
+            "checks": {r.name: r.status.value for r in self.results},
+        }
+
+    def __len__(self) -> int:
+        return len(self.results)
+
+    def __iter__(self):
+        return iter(self.results)
+
+
+# ---------------------------------------------------------------------------
+# Check function protocol
+# ---------------------------------------------------------------------------
+
+CheckFn = Callable[[], CheckResult | bool | str | None]
+
+
+def _wrap_fn(name: str, fn: CheckFn) -> Callable[[], CheckResult]:
+    """
+    Wrap a user-supplied check function.
+
+    The function may return:
+    - :class:`CheckResult` directly
+    - ``True`` → OK
+    - ``False`` → FAIL
+    - ``None`` → OK
+    - ``str`` → OK with that message
+    - raise an exception → FAIL with the exception message
+    """
+    def wrapped() -> CheckResult:
+        t0 = time.monotonic()
+        try:
+            result = fn()
+        except Exception as exc:
+            elapsed = (time.monotonic() - t0) * 1000
+            return CheckResult(
+                name=name,
+                status=Status.FAIL,
+                message=str(exc),
+                duration_ms=elapsed,
+            )
+        elapsed = (time.monotonic() - t0) * 1000
+        if isinstance(result, CheckResult):
+            result.duration_ms = elapsed
+            return result
+        if result is True or result is None:
+            return CheckResult(name=name, status=Status.OK, duration_ms=elapsed)
+        if result is False:
+            return CheckResult(name=name, status=Status.FAIL, duration_ms=elapsed)
+        if isinstance(result, str):
+            return CheckResult(name=name, status=Status.OK, message=result, duration_ms=elapsed)
+        # Unknown — treat as OK
+        return CheckResult(name=name, status=Status.OK, duration_ms=elapsed)
+    return wrapped
+
+
+# ---------------------------------------------------------------------------
+# Registry
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _CheckEntry:
+    name: str
+    fn: Callable[[], CheckResult]
+    tags: frozenset[str]
+    enabled: bool = True
+
+
+class HealthChecker:
+    """
+    Registry of named health checks.
+
+    Usage::
+
+        checker = HealthChecker()
+
+        @checker.register("api_key")
+        def check_api_key():
+            return bool(os.environ.get("ANTHROPIC_API_KEY"))
+
+        report = checker.run()
+        if not report.ok:
+            for r in report.failed:
+                print(r.name, r.message)
     """
 
-    def __init__(self, *, catch_exceptions: bool = True) -> None:
-        self._catch = catch_exceptions
-        self._checks: dict[str, Callable[[], HealthResult]] = {}
+    def __init__(self) -> None:
+        self._checks: dict[str, _CheckEntry] = {}
 
     # ------------------------------------------------------------------
     # Registration
@@ -115,179 +187,176 @@ class AgentHealthCheck:
     def register(
         self,
         name: str,
-        fn: Callable[[], HealthResult] | None = None,
+        fn: CheckFn | None = None,
+        *,
+        tags: frozenset[str] | set[str] | list[str] = frozenset(),
+        enabled: bool = True,
     ) -> Any:
-        """Register a health check function.
+        """
+        Register a health check.
 
-        Can be used as a plain call or as a decorator::
-
-            # Plain call
-            checks.register("ping", lambda: HealthResult.ok())
-
-            # Decorator
-            @checks.register("db")
-            def check_db() -> HealthResult:
-                ...
+        Can be used as a decorator or called directly.
 
         Args:
-            name: Unique check name.
-            fn:   Callable returning :class:`HealthResult`.  When ``None``,
-                  returns a decorator.
-
-        Returns:
-            ``self`` when called with *fn*, or a decorator when *fn* is
-            ``None``.
-
-        Raises:
-            ValueError: If *name* is already registered.
+            name: Unique name for this check.
+            fn: Check callable. If ``None``, returns a decorator.
+            tags: Optional tags for filtering.
+            enabled: Whether the check is enabled by default.
         """
+        def _register(func: CheckFn) -> CheckFn:
+            self._checks[name] = _CheckEntry(
+                name=name,
+                fn=_wrap_fn(name, func),
+                tags=frozenset(tags),
+                enabled=enabled,
+            )
+            return func
+
+        if fn is not None:
+            _register(fn)
+            return fn
+        # Decorator mode
+        return _register
+
+    def add(
+        self,
+        name: str,
+        fn: CheckFn,
+        *,
+        tags: frozenset[str] | set[str] | list[str] = frozenset(),
+        enabled: bool = True,
+    ) -> None:
+        """Add a health check (non-decorator API)."""
+        self.register(name, fn, tags=tags, enabled=enabled)
+
+    def remove(self, name: str) -> None:
+        """Remove a check by name."""
+        self._checks.pop(name, None)
+
+    def enable(self, name: str) -> None:
+        """Enable a check."""
         if name in self._checks:
-            raise ValueError(f"Check '{name}' is already registered")
+            self._checks[name].enabled = True
 
-        if fn is None:
-            # Decorator form
-            def decorator(f: Callable[[], HealthResult]) -> Callable[[], HealthResult]:
-                self._checks[name] = f
-                return f
-
-            return decorator
-
-        self._checks[name] = fn
-        return self
-
-    def unregister(self, name: str) -> AgentHealthCheck:
-        """Remove a registered check.
-
-        Args:
-            name: Check to remove.
-
-        Returns:
-            ``self`` for chaining.
-
-        Raises:
-            CheckNotFoundError: If *name* is not registered.
-        """
-        if name not in self._checks:
-            raise CheckNotFoundError(name)
-        del self._checks[name]
-        return self
+    def disable(self, name: str) -> None:
+        """Disable a check (will show as SKIP in reports)."""
+        if name in self._checks:
+            self._checks[name].enabled = False
 
     # ------------------------------------------------------------------
     # Running checks
     # ------------------------------------------------------------------
 
-    def run(self, name: str) -> HealthResult:
-        """Run a single check by name.
+    def run(
+        self,
+        *,
+        tags: frozenset[str] | set[str] | list[str] | None = None,
+        names: list[str] | None = None,
+    ) -> HealthReport:
+        """
+        Run all registered (and enabled) checks.
 
         Args:
-            name: Check to run.
+            tags: If given, only run checks with at least one matching tag.
+            names: If given, only run checks with these names.
 
         Returns:
-            :class:`HealthResult`.
+            :class:`HealthReport`
+        """
+        tag_filter = frozenset(tags) if tags is not None else None
+        results: list[CheckResult] = []
+        for entry in self._checks.values():
+            if names is not None and entry.name not in names:
+                continue
+            if tag_filter is not None and not (entry.tags & tag_filter):
+                continue
+            if not entry.enabled:
+                results.append(CheckResult(name=entry.name, status=Status.SKIP))
+                continue
+            results.append(entry.fn())
+        return HealthReport(results=results)
+
+    def run_one(self, name: str) -> CheckResult:
+        """
+        Run a single check by name.
+
+        Args:
+            name: Check name.
+
+        Returns:
+            :class:`CheckResult`
 
         Raises:
-            CheckNotFoundError: If *name* is not registered.
+            KeyError: If the check is not registered.
         """
         if name not in self._checks:
-            raise CheckNotFoundError(name)
-        return self._invoke(self._checks[name])
-
-    def run_all(self) -> dict[str, HealthResult]:
-        """Run all registered checks and return a sorted dict of results."""
-        return {name: self._invoke(fn) for name, fn in sorted(self._checks.items())}
-
-    def run_many(self, *names: str) -> dict[str, HealthResult]:
-        """Run a subset of checks and return a dict of results.
-
-        Args:
-            *names: Check names to run.
-
-        Returns:
-            Dict mapping check name to :class:`HealthResult`.
-
-        Raises:
-            CheckNotFoundError: If any name is not registered.
-        """
-        for name in names:
-            if name not in self._checks:
-                raise CheckNotFoundError(name)
-        return {name: self._invoke(self._checks[name]) for name in names}
+            raise KeyError(f"No check named {name!r}")
+        entry = self._checks[name]
+        if not entry.enabled:
+            return CheckResult(name=name, status=Status.SKIP)
+        return entry.fn()
 
     # ------------------------------------------------------------------
-    # Aggregated status
+    # Introspection
     # ------------------------------------------------------------------
 
-    def overall_status(self) -> HealthStatus:
-        """Return the worst status across all registered checks.
+    def names(self) -> list[str]:
+        """Return list of registered check names."""
+        return list(self._checks.keys())
 
-        Returns:
-            :attr:`HealthStatus.FAIL` if any check fails,
-            :attr:`HealthStatus.WARN` if any check warns,
-            :attr:`HealthStatus.OK` otherwise.
-            Returns :attr:`HealthStatus.OK` if no checks are registered.
-        """
-        if not self._checks:
-            return HealthStatus.OK
-        results = self.run_all()
-        statuses = {r.status for r in results.values()}
-        if HealthStatus.FAIL in statuses:
-            return HealthStatus.FAIL
-        if HealthStatus.WARN in statuses:
-            return HealthStatus.WARN
-        return HealthStatus.OK
-
-    def is_healthy(self) -> bool:
-        """Return ``True`` if all checks pass (no FAIL, no WARN)."""
-        return self.overall_status() is HealthStatus.OK
-
-    # ------------------------------------------------------------------
-    # Queries
-    # ------------------------------------------------------------------
-
-    def has(self, name: str) -> bool:
-        """Return ``True`` if *name* is registered."""
-        return name in self._checks
-
-    def check_names(self) -> list[str]:
-        """Return a sorted list of all registered check names."""
-        return sorted(self._checks.keys())
-
-    @property
-    def count(self) -> int:
-        """Number of registered checks."""
+    def __len__(self) -> int:
         return len(self._checks)
 
-    @property
-    def is_empty(self) -> bool:
-        """``True`` if no checks are registered."""
-        return len(self._checks) == 0
+    def __contains__(self, name: str) -> bool:
+        return name in self._checks
 
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
 
-    def _invoke(self, fn: Callable[[], HealthResult]) -> HealthResult:
-        start = time.monotonic()
-        try:
-            result = fn()
-            elapsed = (time.monotonic() - start) * 1000
-            # Attach timing even if the function already set latency_ms
-            return HealthResult(
-                status=result.status,
-                message=result.message,
-                data=result.data,
-                latency_ms=elapsed,
-            )
-        except Exception as exc:
-            elapsed = (time.monotonic() - start) * 1000
-            if not self._catch:
-                raise
-            return HealthResult(
-                status=HealthStatus.FAIL,
-                message=f"Exception: {exc}",
-                data={"exception": str(exc), "type": type(exc).__name__},
-                latency_ms=elapsed,
-            )
+# ---------------------------------------------------------------------------
+# Module-level default checker
+# ---------------------------------------------------------------------------
 
-    def __repr__(self) -> str:
-        return f"AgentHealthCheck(checks={self.count})"
+_default_checker = HealthChecker()
+
+
+def register(
+    name: str,
+    fn: CheckFn | None = None,
+    *,
+    tags: frozenset[str] | set[str] | list[str] = frozenset(),
+    enabled: bool = True,
+) -> Any:
+    """Register a check on the default :class:`HealthChecker`."""
+    return _default_checker.register(name, fn, tags=tags, enabled=enabled)
+
+
+def run(
+    *,
+    tags: frozenset[str] | set[str] | list[str] | None = None,
+    names: list[str] | None = None,
+) -> HealthReport:
+    """Run all checks on the default :class:`HealthChecker`."""
+    return _default_checker.run(tags=tags, names=names)
+
+
+def run_one(name: str) -> CheckResult:
+    """Run a single check on the default :class:`HealthChecker`."""
+    return _default_checker.run_one(name)
+
+
+# ---------------------------------------------------------------------------
+# Convenience result builders
+# ---------------------------------------------------------------------------
+
+def ok(name: str, message: str = "", **details: Any) -> CheckResult:
+    """Build an OK CheckResult."""
+    return CheckResult(name=name, status=Status.OK, message=message, details=details)
+
+
+def warn(name: str, message: str = "", **details: Any) -> CheckResult:
+    """Build a WARN CheckResult."""
+    return CheckResult(name=name, status=Status.WARN, message=message, details=details)
+
+
+def fail(name: str, message: str = "", **details: Any) -> CheckResult:
+    """Build a FAIL CheckResult."""
+    return CheckResult(name=name, status=Status.FAIL, message=message, details=details)
